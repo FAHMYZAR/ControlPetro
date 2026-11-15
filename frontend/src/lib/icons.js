@@ -42,5 +42,8 @@ export const ICONS = {
   save: '<path d="M5 3h11l4 4v14H5z"/><path d="M8 3v5h6"/><path d="M8 21v-7h8"/>',
   chevronRight: '<path d="M9 6l6 6-6 6"/>',
   chevronLeft: '<path d="M15 6l-6 6 6 6"/>',
-  back: '<path d="M15 6l-6 6 6 6"/>'
+  back: '<path d="M15 6l-6 6 6 6"/>',
+  dots: '<circle cx="12" cy="5" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="19" r="1.5" fill="currentColor" stroke="none"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18"/><path d="M12 3a14 14 0 0 0 0 18"/>',
+  route: '<circle cx="5" cy="19" r="2"/><circle cx="19" cy="5" r="2"/><path d="M7 19h7a5 5 0 0 0 5-5V7"/>'
 };

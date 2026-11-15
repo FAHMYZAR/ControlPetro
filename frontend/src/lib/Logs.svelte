@@ -12,7 +12,11 @@
     busy = true;
     const url = '/api/logs?limit=300' + (sel ? '&app=' + encodeURIComponent(sel) : '');
     const r = await api(url); const j = await r.json();
-    text = (j.logs || []).map(x => new Date(x.t).toLocaleTimeString() + ' [' + x.app + '] ' + x.line).join('\n') || '(belum ada log)';
+    text = (j.logs || []).map(x => {
+      // QR code / ASCII art lines: jangan kasih prefix biar bisa di-scan
+      if (/^[█▄▀▌▐░▒▓ ]+$/.test(x.line.trim()) && x.line.trim().length > 10) return x.line;
+      return new Date(x.t).toLocaleTimeString() + ' [' + x.app + '] ' + x.line;
+    }).join('\n') || '(belum ada log)';
     busy = false;
   }
   function download() {

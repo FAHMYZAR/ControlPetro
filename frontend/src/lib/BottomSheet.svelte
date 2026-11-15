@@ -146,13 +146,13 @@
         const fd = new FormData();
         fd.append('name', nm); fd.append('description', desc.trim()); fd.append('stack', stack);
         fd.append('port', String(allocPort)); fd.append('command', cmd);
-        fd.append('env', JSON.stringify({})); fd.append('autostart', 'false');
+        fd.append('env', JSON.stringify({})); fd.append('autostart', 'true');
         fd.append('wizard', 'true'); fd.append('installCommand', ''); fd.append('buildCommand', '');
         fd.append('sourceType', 'upload');
         for (const f of pickedFiles) fd.append('files', f, f.name);
         r = await fetch('/api/apps/create', { method: 'POST', credentials: 'same-origin', body: fd });
       } else {
-        const payload = { name: nm, description: desc.trim(), stack, port: allocPort, command: cmd, env: {}, autostart: false, wizard: true, installCommand: '', buildCommand: '', source: { type: source } };
+        const payload = { name: nm, description: desc.trim(), stack, port: allocPort, command: cmd, env: {}, autostart: true, wizard: true, installCommand: '', buildCommand: '', source: { type: source } };
         if (source === 'git') { payload.source.url = gitUrl.trim(); payload.source.branch = gitBranch.trim() || ''; }
         if (source === 'empty') payload.source.template = template;
         r = await fetch('/api/apps/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin', body: JSON.stringify(payload) });

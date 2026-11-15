@@ -172,7 +172,26 @@ let domainConfig = null; // { hostname, tunnelId, tunnelName, tunnelToken, apiTo
 let domainProc = null, domainLogs = [], domainStatus = 'stopped', domainManualStop = false, domainCrashWindow = [];
 function loadDomain() { try { domainConfig = JSON.parse(fs.readFileSync(DOMAIN_FILE, 'utf8')); if (!domainConfig || typeof domainConfig !== 'object') domainConfig = null; } catch { domainConfig = null; } }
 function saveDomain() { try { fs.writeFileSync(DOMAIN_FILE, JSON.stringify(domainConfig || {}, null, 2) + '\n', { mode: 0o600 }); } catch (e) { log('save domain failed', e.message); } }
+// Migrasi config SaaS lama (1 zone di field `saas`) ke list `saasZones`; custom hostname
+// lama ikut ke zone itu. Jalan sekali saat startup, hasilnya langsung disimpan.
+function migrateSaasZones() {
+  if (!domainConfig || typeof domainConfig !== 'object') return false;
+  let changed = false;
+  if (!Array.isArray(domainConfig.saasZones)) { domainConfig.saasZones = []; changed = true; }
+  const legacy = domainConfig.saas;
+  if (legacy && legacy.zoneId && !domainConfig.saasZones.some((z) => z && z.zoneId === legacy.zoneId)) {
+    domainConfig.saasZones.push({ zoneId: legacy.zoneId, zoneName: legacy.zoneName || '', fallbackOrigin: legacy.fallbackOrigin || '' });
+    changed = true;
+  }
+  if (legacy) { delete domainConfig.saas; changed = true; }
+  const firstZone = domainConfig.saasZones[0];
+  for (const d of (domainConfig.customHostnames || [])) {
+    if (d && !d.zoneId && firstZone) { d.zoneId = firstZone.zoneId; changed = true; }
+  }
+  return changed;
+}
 loadDomain();
+if (migrateSaasZones()) saveDomain();
 function domainPushLog(line) {
   domainLogs.push({ t: Date.now(), line: String(line).slice(0, 2000) });
   if (domainLogs.length > 500) domainLogs.splice(0, domainLogs.length - 500);
@@ -261,13 +280,18 @@ function stopDomain() {
   if (domainProc) { try { killGroup(domainProc, 'SIGTERM'); } catch {} domainProc = null; }
   domainStatus = 'stopped';
 }
-// Bangun ingress tunnel: domain utama -> PORT, domain tambahan -> port masing-masing.
+// Bangun ingress tunnel: domain utama -> PORT, domain tambahan -> port masing-masing,
+// custom hostname (menu Ingress) -> port masing-masing. Custom hostname WAJIB ada di sini:
+// request-nya sampai ke tunnel dengan Host = hostname custom, tanpa rule ini kena catch-all 404.
 function buildIngress() {
   const rules = [];
   if (domainConfig && domainConfig.hostname) {
     rules.push({ hostname: domainConfig.hostname, service: 'http://localhost:' + PORT });
   }
   for (const d of ((domainConfig && domainConfig.extraDomains) || [])) {
+    if (d && d.hostname && d.port) rules.push({ hostname: d.hostname, service: 'http://localhost:' + d.port });
+  }
+  for (const d of ((domainConfig && domainConfig.customHostnames) || [])) {
     if (d && d.hostname && d.port) rules.push({ hostname: d.hostname, service: 'http://localhost:' + d.port });
   }
   rules.push({ service: 'http_status:404' });
@@ -303,6 +327,13 @@ function domainPublic() {
     extraDomains: ((domainConfig && domainConfig.extraDomains) || []).map((d) => ({
       hostname: d.hostname || '', port: d.port || 0, zoneName: d.zoneName || '',
     })),
+    customHostnames: ((domainConfig && domainConfig.customHostnames) || []).map((d) => ({
+      hostname: d.hostname || '', port: d.port || 0, zoneId: d.zoneId || '',
+      zoneName: (saasZoneById(d.zoneId) || {}).zoneName || '',
+    })),
+    saasZones: saasZones().map((z) => ({ zoneId: z.zoneId || '', zoneName: z.zoneName || '', fallbackOrigin: z.fallbackOrigin || '' })),
+    // Field lama, dipertahankan buat kompatibilitas: = zone pertama.
+    saas: saasZones()[0] ? { zoneName: saasZones()[0].zoneName || '', fallbackOrigin: saasZones()[0].fallbackOrigin || '' } : null,
     logs: domainLogs.slice(-50).map((l) => l.line),
   };
 }
@@ -915,6 +946,17 @@ app.post('/api/apps/:name/public', (req, res) => {
   log('app public toggled', name, 'public=', val);
   return res.json({ ok: true, app: name, public: val });
 });
+app.post('/api/apps/:name/autostart', (req, res) => {
+  const name = decodeURIComponent(req.params.name);
+  const a = apps.get(name);
+  if (!a) return res.status(404).json({ error: 'app not found' });
+  const val = (req.body || {}).autostart;
+  if (typeof val !== 'boolean') return res.status(400).json({ error: 'autostart harus boolean' });
+  a.cfg.autostart = val;
+  saveApps();
+  log('app autostart toggled', name, 'autostart=', val);
+  return res.json({ ok: true, app: name, autostart: val });
+});
 // ---- Backup custom (reimage) ----
 // GET /api/backup/info -> breakdown ukuran (sistem, password, per app) + total default (semua dicentang).
 // GET /api/backup/download?password=1&apps=nama1,nama2 -> zip (atau .tar.gz kalau `zip` tidak ada)
@@ -1163,7 +1205,10 @@ app.post('/api/domain/setup', async (req, res) => {
       type: 'CNAME', name: hostname, content: tunnelId + '.cfargotunnel.com', proxied: true,
     });
     // Pertahankan domain tambahan (kalau ada): arahkan DNS-nya ke tunnel baru.
+    // Custom hostname + config SaaS ikut dipertahankan (DNS-nya milik orang lain, tidak disentuh).
     const keepExtras = (domainConfig && domainConfig.extraDomains) || [];
+    const keepCustoms = (domainConfig && domainConfig.customHostnames) || [];
+    const keepSaasZones = (domainConfig && domainConfig.saasZones) || [];
     for (const d of keepExtras) {
       if (d && d.dnsRecordId && d.zoneId) {
         try {
@@ -1177,6 +1222,8 @@ app.post('/api/domain/setup', async (req, res) => {
       hostname, tunnelId, tunnelName: 'controlpetro-' + subdomain, tunnelToken,
       apiToken, zoneId, accountId, dnsRecordId: dns.id || '',
       extraDomains: keepExtras,
+      customHostnames: keepCustoms,
+      saasZones: keepSaasZones,
     };
     saveDomain();
     await syncDomainIngress(false);
@@ -1244,6 +1291,185 @@ app.post('/api/domain/extra/delete', async (req, res) => {
     return res.json({ ok: true, hostname });
   } catch (e) { return res.status(400).json({ error: 'gagal hapus domain: ' + e.message }); }
 });
+// ---- Ingress: custom hostname (Cloudflare for SaaS) ----
+// Custom hostname = domain milik pihak lain (DNS di luar akun ini) yang CNAME ke
+// fallback origin kita. Request-nya sampai ke tunnel dengan Host = hostname custom,
+// jadi tunnel WAJIB punya ingress rule buat hostname itu, kalau tidak: 404 catch-all.
+// Berbeda dengan extraDomains: route-route ini TIDAK PERNAH menyentuh DNS.
+function validCustomHostname(h) {
+  return /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/.test(h);
+}
+// Daftar zone SaaS yang dikonfigurasi (multi-zone: tiap zone punya fallback origin sendiri).
+// Tiap custom hostname menyimpan zoneId pemiliknya; zone cuma ngaruh ke pendaftaran di
+// Cloudflare + status + target CNAME, tidak ngaruh ke routing tunnel.
+function saasZones() {
+  return (domainConfig && Array.isArray(domainConfig.saasZones)) ? domainConfig.saasZones : [];
+}
+function saasZoneById(zoneId) {
+  return saasZones().find((z) => z && z.zoneId === zoneId) || null;
+}
+function saasZonesPublic() {
+  return saasZones().map((z) => ({ zoneId: z.zoneId || '', zoneName: z.zoneName || '', fallbackOrigin: z.fallbackOrigin || '' }));
+}
+async function cfListCustomHostnames(apiToken, zoneId) {
+  const r = await cfApi(apiToken, 'GET', '/zones/' + zoneId + '/custom_hostnames?per_page=100');
+  return Array.isArray(r) ? r : [];
+}
+// GET /api/domain/ingress -> semua rule ingress (utama + tambahan + custom) + config SaaS.
+app.get('/api/domain/ingress', async (req, res) => {
+  const apiToken = domainConfig && domainConfig.apiToken;
+  const zones = saasZones();
+  const rules = [];
+  if (domainConfig && domainConfig.hostname) rules.push({ hostname: domainConfig.hostname, port: PORT, source: 'utama' });
+  for (const d of ((domainConfig && domainConfig.extraDomains) || [])) {
+    if (d && d.hostname) rules.push({ hostname: d.hostname, port: d.port || 0, source: 'tambahan' });
+  }
+  const customs = ((domainConfig && domainConfig.customHostnames) || []).filter((d) => d && d.hostname);
+  // Status Cloudflare (best-effort, per zone): kalau 1 zone gagal dibaca (misal token
+  // tidak punya izin SSL di zone itu), zone lain tetap tampil. Rule tetap tampil dengan
+  // status 'unknown', supaya visibilitas ingress tidak ikut mati.
+  let cfByHost = {}, cfErrors = [];
+  if (apiToken && customs.length) {
+    for (const z of zones) {
+      if (!z || !z.zoneId) continue;
+      try {
+        for (const h of await cfListCustomHostnames(apiToken, z.zoneId)) {
+          if (h && h.hostname) cfByHost[h.hostname] = h;
+        }
+      } catch (e) { cfErrors.push({ zoneName: z.zoneName || z.zoneId, error: e.message || String(e) }); }
+    }
+  }
+  for (const d of customs) {
+    const h = cfByHost[d.hostname];
+    const zone = saasZoneById(d.zoneId);
+    rules.push({
+      hostname: d.hostname, port: d.port || 0, source: 'custom',
+      zoneId: d.zoneId || '', zoneName: zone ? (zone.zoneName || '') : '',
+      status: h ? (h.status || 'unknown') : 'unknown',
+      sslStatus: h && h.ssl ? (h.ssl.status || '') : '',
+      expiresOn: h && h.ssl ? (h.ssl.expires_on || '') : '',
+    });
+  }
+  const first = zones[0] || null;
+  return res.json({
+    ok: true,
+    saas: first ? { zoneName: first.zoneName || '', fallbackOrigin: first.fallbackOrigin || '' } : null,
+    saasZones: saasZonesPublic(), rules,
+    cfError: cfErrors.map((e) => e.zoneName + ': ' + e.error).join('; '),
+    cfErrors,
+  });
+});
+// POST /api/domain/ingress/zone {zoneId, fallbackOrigin} -> tambah/update 1 zone SaaS.
+// Fallback origin-nya sendiri diatur di dashboard Cloudflare (harus record proxied di zone itu);
+// menu ini hanya mencatat zone + hostname fallback yang dipakai sebagai target CNAME.
+async function saveSaasZone(req, res) {
+  const zoneId = String((req.body || {}).zoneId || '').trim();
+  const fallbackOrigin = String((req.body || {}).fallbackOrigin || '').trim().toLowerCase();
+  if (!zoneId || !fallbackOrigin) return res.status(400).json({ error: 'zoneId + fallbackOrigin wajib diisi' });
+  if (!validCustomHostname(fallbackOrigin)) return res.status(400).json({ error: 'fallbackOrigin bukan hostname valid' });
+  const apiToken = domainConfig && domainConfig.apiToken;
+  if (!apiToken) return res.status(400).json({ error: 'hubungkan Cloudflare dulu (paste API token)' });
+  try {
+    const zone = await cfApi(apiToken, 'GET', '/zones/' + zoneId);
+    if (!domainConfig) domainConfig = {};
+    if (!Array.isArray(domainConfig.saasZones)) domainConfig.saasZones = [];
+    const existing = domainConfig.saasZones.find((z) => z && z.zoneId === zoneId);
+    if (existing) {
+      existing.zoneName = zone.name || existing.zoneName || '';
+      existing.fallbackOrigin = fallbackOrigin;
+    } else {
+      domainConfig.saasZones.push({ zoneId, zoneName: zone.name || '', fallbackOrigin });
+    }
+    saveDomain();
+    return res.json({ ok: true, saasZones: saasZonesPublic() });
+  } catch (e) { return res.status(400).json({ error: 'gagal simpan config SaaS: ' + e.message }); }
+}
+app.post('/api/domain/ingress/zone', saveSaasZone);
+app.post('/api/domain/ingress/saas', saveSaasZone); // alias route lama, perilaku sama
+// POST /api/domain/ingress/zone/delete {zoneId} -> hapus zone dari daftar panel.
+// Diblokir kalau masih ada custom hostname di zone itu (hapus dulu satu-satu, biar tidak
+// ada hostname yatim yang nyangkut di Cloudflare). Setting SaaS di dashboard tidak diubah.
+app.post('/api/domain/ingress/zone/delete', async (req, res) => {
+  const zoneId = String((req.body || {}).zoneId || '').trim();
+  if (!zoneId) return res.status(400).json({ error: 'zoneId wajib diisi' });
+  const zones = saasZones();
+  const idx = zones.findIndex((z) => z && z.zoneId === zoneId);
+  if (idx < 0) return res.status(404).json({ error: 'zone tidak ditemukan' });
+  const used = ((domainConfig && domainConfig.customHostnames) || []).filter((d) => d && d.zoneId === zoneId);
+  if (used.length) {
+    return res.status(400).json({ error: 'zone masih dipakai ' + used.length + ' custom hostname, hapus dulu: ' + used.map((d) => d.hostname).join(', ') });
+  }
+  zones.splice(idx, 1);
+  saveDomain();
+  return res.json({ ok: true });
+});
+// POST /api/domain/ingress/add {hostname, port, zoneId?} -> daftarkan custom hostname + rule ingress.
+// zoneId opsional: kalau tidak diisi, pakai zone pertama. 1 hostname cuma boleh di 1 zone.
+app.post('/api/domain/ingress/add', async (req, res) => {
+  const hostname = String((req.body || {}).hostname || '').trim().toLowerCase();
+  const port = parseInt((req.body || {}).port, 10);
+  const zoneId = String((req.body || {}).zoneId || '').trim();
+  if (!validCustomHostname(hostname)) return res.status(400).json({ error: 'hostname tidak valid (contoh: app.contoh.com)' });
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return res.status(400).json({ error: 'port harus angka 1-65535' });
+  const apiToken = domainConfig && domainConfig.apiToken;
+  if (!apiToken) return res.status(400).json({ error: 'hubungkan Cloudflare dulu (paste API token)' });
+  if (!domainConfig || !domainConfig.tunnelId || !domainConfig.accountId) return res.status(400).json({ error: 'pasang domain utama dulu' });
+  const zone = zoneId ? saasZoneById(zoneId) : saasZones()[0];
+  if (!zone) return res.status(400).json({ error: zoneId ? 'zone SaaS belum diatur di menu Ingress' : 'atur zone SaaS + fallback origin dulu di menu Ingress' });
+  if (!zone.fallbackOrigin) return res.status(400).json({ error: 'fallback origin zone ' + (zone.zoneName || zone.zoneId) + ' belum diatur' });
+  const customs = domainConfig.customHostnames || [];
+  const extras = domainConfig.extraDomains || [];
+  if (domainConfig.hostname === hostname || extras.some((d) => d.hostname === hostname) || customs.some((d) => d.hostname === hostname)) {
+    return res.status(400).json({ error: 'domain sudah ada' });
+  }
+  try {
+    // Adopsi kalau custom hostname sudah ada di Cloudflare (misal dibuat manual di dashboard).
+    let cfId = '';
+    const existing = (await cfListCustomHostnames(apiToken, zone.zoneId)).find((h) => h && h.hostname === hostname);
+    if (existing) {
+      cfId = existing.id || '';
+    } else {
+      const created = await cfApi(apiToken, 'POST', '/zones/' + zone.zoneId + '/custom_hostnames', {
+        hostname, ssl: { method: 'http', type: 'dv' },
+      });
+      cfId = (created && created.id) || '';
+    }
+    if (!Array.isArray(domainConfig.customHostnames)) domainConfig.customHostnames = [];
+    domainConfig.customHostnames.push({ hostname, port, cfId, zoneId: zone.zoneId });
+    saveDomain();
+    await syncDomainIngress(true);
+    return res.json({ ok: true, hostname, port, zoneId: zone.zoneId, zoneName: zone.zoneName || '', cnameTarget: zone.fallbackOrigin });
+  } catch (e) { return res.status(400).json({ error: 'gagal tambah ingress: ' + e.message }); }
+});
+// POST /api/domain/ingress/delete {hostname} -> hapus custom hostname (+ rule ingress). DNS tidak disentuh.
+app.post('/api/domain/ingress/delete', async (req, res) => {
+  const hostname = String((req.body || {}).hostname || '').trim().toLowerCase();
+  if (!hostname) return res.status(400).json({ error: 'hostname wajib diisi' });
+  const apiToken = domainConfig && domainConfig.apiToken;
+  if (!apiToken) return res.status(400).json({ error: 'hubungkan Cloudflare dulu (paste API token)' });
+  try {
+    const customs = (domainConfig && domainConfig.customHostnames) || [];
+    const idx = customs.findIndex((d) => d && d.hostname === hostname);
+    if (idx < 0) return res.status(404).json({ error: 'hostname tidak ditemukan' });
+    const item = customs[idx];
+    // Hapus custom hostname di Cloudflare dari zone pemiliknya (best-effort, mengikuti pola extra/delete).
+    const zoneId = item.zoneId || (saasZones()[0] || {}).zoneId || '';
+    if (zoneId) {
+      try {
+        let cfId = item.cfId || '';
+        if (!cfId) {
+          const found = (await cfListCustomHostnames(apiToken, zoneId)).find((h) => h && h.hostname === hostname);
+          cfId = (found && found.id) || '';
+        }
+        if (cfId) await cfApi(apiToken, 'DELETE', '/zones/' + zoneId + '/custom_hostnames/' + cfId);
+      } catch {}
+    }
+    customs.splice(idx, 1);
+    saveDomain();
+    await syncDomainIngress(true);
+    return res.json({ ok: true, hostname });
+  } catch (e) { return res.status(400).json({ error: 'gagal hapus ingress: ' + e.message }); }
+});
 app.post('/api/domain/disconnect', async (req, res) => {
   const apiToken = domainConfig && domainConfig.apiToken;
   const old = domainConfig || {};
@@ -1260,11 +1486,23 @@ app.post('/api/domain/disconnect', async (req, res) => {
         try { await cfApi(apiToken, 'DELETE', '/zones/' + d.zoneId + '/dns_records/' + d.dnsRecordId); } catch {}
       }
     }
+    // Hapus juga custom hostname (SaaS) di Cloudflare, tiap hostname dari zone pemiliknya.
+    // DNS milik orang lain tidak disentuh.
+    if (apiToken) {
+      const fallbackZoneId = (old.saasZones && old.saasZones[0] && old.saasZones[0].zoneId) || (old.saas && old.saas.zoneId) || '';
+      for (const d of (old.customHostnames || [])) {
+        const zid = (d && d.zoneId) || fallbackZoneId;
+        if (d && d.cfId && zid) {
+          try { await cfApi(apiToken, 'DELETE', '/zones/' + zid + '/custom_hostnames/' + d.cfId); } catch {}
+        }
+      }
+    }
   } catch {}
   stopDomain();
   // API token dipertahankan (biar bisa pasang domain baru tanpa paste ulang).
+  // Daftar zone SaaS dipertahankan (zone + fallback bisa dipakai lagi habis pasang ulang).
   // Tunnel di Cloudflare yang tidak terhapus (kalau tanpa API token) harus dihapus manual.
-  domainConfig = { hostname: '', tunnelId: '', tunnelName: '', tunnelToken: '', apiToken: apiToken || '', zoneId: '', accountId: old.accountId || '', dnsRecordId: '', extraDomains: [] };
+  domainConfig = { hostname: '', tunnelId: '', tunnelName: '', tunnelToken: '', apiToken: apiToken || '', zoneId: '', accountId: old.accountId || '', dnsRecordId: '', extraDomains: [], customHostnames: [], saasZones: old.saasZones || (old.saas ? [old.saas] : []) };
   saveDomain();
   return res.json({ ok: true, note: apiToken ? 'Tunnel + DNS dihapus dari Cloudflare.' : 'Tunnel dihentikan lokal. Hapus tunnel + DNS manual di dashboard Cloudflare (tanpa API token).' });
 });

@@ -82,6 +82,14 @@
       showToast(name + (val ? ' jadi Publik' : ' jadi Private')); loadApps();
     } catch (e) { showToast('Gagal ubah: ' + e.message); }
   }
+  async function toggleAutostart(name, val) {
+    try {
+      const r = await api('/api/apps/' + encodeURIComponent(name) + '/autostart', { method: 'POST', body: JSON.stringify({ autostart: val }) });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'gagal');
+      showToast(name + (val ? ' auto-start ON' : ' auto-start OFF')); loadApps();
+    } catch (e) { showToast('Gagal ubah: ' + e.message); }
+  }
   function go(v) { if (v === 'terminal') { termTargetApp = ''; ensureTerminal(); } view = v; drawer = false; location.hash = v; if (v === 'home') loadStats(); if (v === 'apps') loadApps(); if (v === 'settings') loadCfg(); }
   function openLogs(name) { focusApp = name; go('logs'); }
   async function deleteApp(name) {
@@ -106,7 +114,8 @@
       const r = await fetch('/api/me', { credentials: 'same-origin' });
       if (!r.ok) { authed = false; return; }
       const j = await r.json(); user = j.user; authed = true;
-      const start = location.hash.replace('#', '') || 'home';
+      // Hash boleh membawa sub-route (mis. #domain/ingress): segmen pertama yang menentukan menu.
+      const start = (location.hash.replace('#', '') || 'home').split('/')[0];
       if (NAV.some(n => n.id === start)) view = start;
       await Promise.all([loadStats(), loadCfg()]);
     } catch { authed = false; }
@@ -146,8 +155,8 @@
     <main class:wide={view === 'terminal'}>
       {#key view}
         <div class="anim-fade">
-          {#if view === 'home'}<Home {apps} {stats} onAct={act} onOpenSheet={() => openSheetFor(null)} onOpenLogs={openLogs} onOpenFiles={openFiles} onRefresh={refreshAll} onDelete={deleteApp} onSetup={openSheetFor} onOpenTerm={openTerm} onTogglePublic={togglePublic} onEnv={openEnv} />{/if}
-          {#if view === 'apps'}<Apps {apps} onAct={act} onOpenSheet={() => openSheetFor(null)} onOpenLogs={openLogs} onOpenFiles={openFiles} onDelete={deleteApp} onSetup={openSheetFor} onOpenTerm={openTerm} onTogglePublic={togglePublic} onEnv={openEnv} />{/if}
+          {#if view === 'home'}<Home {apps} {stats} onAct={act} onOpenSheet={() => openSheetFor(null)} onOpenLogs={openLogs} onOpenFiles={openFiles} onRefresh={refreshAll} onDelete={deleteApp} onSetup={openSheetFor} onOpenTerm={openTerm} onTogglePublic={togglePublic} onToggleAutostart={toggleAutostart} onEnv={openEnv} />{/if}
+          {#if view === 'apps'}<Apps {apps} onAct={act} onOpenSheet={() => openSheetFor(null)} onOpenLogs={openLogs} onOpenFiles={openFiles} onDelete={deleteApp} onSetup={openSheetFor} onOpenTerm={openTerm} onTogglePublic={togglePublic} onToggleAutostart={toggleAutostart} onEnv={openEnv} />{/if}
           {#if view === 'terminal'}{#if TerminalView}<svelte:component this={TerminalView} {apps} initialApp={termTargetApp} onOpenLogs={openLogs} />{:else}<div class="center">Memuat terminal...</div>{/if}{/if}
           {#if view === 'logs'}<Logs {apps} focusApp={focusApp} />{/if}
           {#if view === 'files'}{#key fileNonce}<FileManager initialPath={filePath} onToast={showToast} />{/key}{/if}

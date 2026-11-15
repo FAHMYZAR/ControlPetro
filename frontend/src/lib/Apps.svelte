@@ -1,6 +1,6 @@
 <script>
   import Icon from './Icon.svelte';
-  export let apps = [], onAct, onOpenSheet, onOpenLogs, onOpenFiles, onDelete, onSetup, onOpenTerm, onTogglePublic, onEnv;
+  export let apps = [], onAct, onOpenSheet, onOpenLogs, onOpenFiles, onDelete, onSetup, onOpenTerm, onTogglePublic, onToggleAutostart, onEnv;
   let q = '', filter = 'all';
   $: list = apps.filter(a => {
     if (filter === 'running' && a.status !== 'running') return false;
@@ -33,6 +33,7 @@
           {#if a.suspended}<button class="btn small primary" on:click|stopPropagation={() => onAct(a.name, 'resume')}><Icon name="play" size={14} /> Aktifkan</button>{:else}<button class="btn small" on:click|stopPropagation={() => onAct(a.name, 'suspend')}><Icon name="pause" size={14} /> Suspend</button>{/if}
           <button class="btn small primary" on:click|stopPropagation={() => window.open('/app/' + a.name + '/', '_blank')}><Icon name="open" size={14} /> Buka</button>
           <button class="btn small" class:primary={a.public} title={a.public ? 'Publik: bisa dibuka siapa aja tanpa login' : 'Private: hanya yang login'} on:click|stopPropagation={() => onTogglePublic && onTogglePublic(a.name, !a.public)}><Icon name={a.public ? 'eye' : 'lock'} size={14} /> {a.public ? 'Publik' : 'Private'}</button>
+          <button class="btn small" class:primary={a.autostart !== false} title={a.autostart !== false ? 'Auto-start ON: app nyala sendiri pas ControlPetro restart' : 'Auto-start OFF: app tidak nyala sendiri pas restart'} on:click|stopPropagation={() => onToggleAutostart && onToggleAutostart(a.name, !(a.autostart !== false))}><Icon name="refresh" size={14} /> {a.autostart !== false ? 'Auto-start' : 'No auto-start'}</button>
           <button class="btn small" on:click|stopPropagation={() => onOpenLogs(a.name)}><Icon name="logs" size={14} /> Log</button>
           <button class="btn small" on:click|stopPropagation={() => onOpenTerm && onOpenTerm(a.name)}><Icon name="terminal" size={14} /> Terminal</button>
           <button class="btn small" on:click|stopPropagation={() => onOpenFiles && onOpenFiles('apps/' + a.name)}><Icon name="folder" size={14} /> File</button>

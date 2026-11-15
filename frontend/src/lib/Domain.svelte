@@ -1,19 +1,42 @@
 <script>
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import Icon from './Icon.svelte';
+  import DomainDashboard from './DomainDashboard.svelte';
+  import DomainCloudflare from './DomainCloudflare.svelte';
+  import DomainIngress from './DomainIngress.svelte';
+
+  // Shell halaman Domain: 3 sub-tab (Dashboard / Cloudflare / Ingress) + seluruh
+  // logika API. Tab-tab hanya menampilkan data dan memanggil callback dari sini,
+  // supaya kontrak API dan perilaku backend tetap sama seperti sebelum refactor.
+  const TABS = [
+    { id: 'dashboard', label: 'Dashboard', icon: 'apps' },
+    { id: 'cloudflare', label: 'Cloudflare', icon: 'globe' },
+    { id: 'ingress', label: 'Ingress', icon: 'route' },
+  ];
+  let tab = 'dashboard';
 
   let domain = null, loading = true;
   let err = '';
-  let busy = ''; // 'connect' | 'setup' | 'restart' | 'disconnect' | 'status' | 'extraAdd' | 'extraDel'
-  let apiToken = '', zones = [], zoneId = '', subdomain = '';
-  let showSetup = false; // form pilih zone + subdomain sesudah connect sukses
-  let showConnect = false; // form hubungkan (awal, atau ganti domain)
-  // Domain tambahan
-  let extraZones = [], extraZoneId = '', extraSubdomain = '', extraPort = '';
-  let showTambah = false, errExtra = '';
+  let busy = ''; // 'connect' | 'setup' | 'restart' | 'disconnect' | 'status' | 'extraAdd' | 'extraDel' | 'zoneSave' | 'zoneDel' | 'ingressAdd' | 'ingressDel'
+  let ingress = null, ingressErr = '';
+  let zonesCache = null;
+  let pollTimer = null;
 
-  async function loadStatus(retry = 0) {
-    busy = 'status';
+  function syncTabFromHash() {
+    const parts = location.hash.replace('#', '').split('/');
+    if (parts[0] !== 'domain') return;
+    const t = parts[1] || 'dashboard';
+    if (TABS.some((x) => x.id === t)) tab = t;
+  }
+
+  function goTab(t) {
+    const target = '#domain/' + t;
+    if (location.hash === target) tab = t;
+    else location.hash = 'domain/' + t; // hashchange -> syncTabFromHash
+  }
+
+  async function loadStatus(retry = 0, quiet = false) {
+    if (!quiet) busy = 'status';
     try {
       const r = await fetch('/api/domain/status', { credentials: 'same-origin' });
       const d = await r.json().catch(() => ({}));
@@ -25,41 +48,65 @@
       // misal server lagi sibuk restart tunnel habis tambah/hapus domain.
       if (retry < 2) {
         await new Promise((ok) => setTimeout(ok, 1500));
-        return loadStatus(retry + 1);
+        return loadStatus(retry + 1, quiet);
       }
-      err = e.message;
+      // Polling berkala gagal diam-diam: data lama dipertahankan, tanpa kedip error.
+      if (!quiet) err = e.message;
     }
-    busy = ''; loading = false;
+    if (!quiet) { busy = ''; loading = false; }
   }
 
-  async function connect() {
-    if (!apiToken.trim()) { err = 'API token wajib diisi.'; return; }
-    err = ''; busy = 'connect';
+  async function loadIngress(quiet = false) {
+    try {
+      const r = await fetch('/api/domain/ingress', { credentials: 'same-origin' });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || 'gagal memuat ingress');
+      ingress = d; ingressErr = '';
+    } catch (e) {
+      if (!quiet) ingressErr = e.message;
+    }
+  }
+
+  async function loadZones() {
+    if (zonesCache) return { ok: true, zones: zonesCache };
+    try {
+      const r = await fetch('/api/domain/zones', { credentials: 'same-origin' });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || 'gagal ambil zones');
+      zonesCache = d.zones || [];
+      return { ok: true, zones: zonesCache };
+    } catch (e) { return { ok: false, error: e.message }; }
+  }
+
+  function validSubdomain(s) { return /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(s); }
+  function validHostname(h) { return /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/.test(h); }
+
+  async function connect(apiToken) {
+    if (!apiToken || !apiToken.trim()) return { ok: false, error: 'API token wajib diisi.' };
+    busy = 'connect';
     try {
       const r = await fetch('/api/domain/connect', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ apiToken: apiToken.trim() }) });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || 'gagal hubungkan Cloudflare');
-      zones = d.zones || [];
-      zoneId = zones.length ? zones[0].id : '';
-      showSetup = true; showConnect = false;
-    } catch (e) { err = e.message; }
-    busy = '';
+      zonesCache = null; // token baru -> zone list bisa berbeda
+      return { ok: true, zones: d.zones || [] };
+    } catch (e) { return { ok: false, error: e.message }; }
+    finally { busy = ''; }
   }
 
-  function validSubdomain(s) { return /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(s); }
-
-  async function setup() {
-    if (!zoneId) { err = 'Pilih zone dulu.'; return; }
-    if (!validSubdomain(subdomain.trim().toLowerCase())) { err = 'Subdomain tidak valid. Pakai huruf kecil, angka, dan dash, tanpa spasi. Contoh: srv9'; return; }
-    err = ''; busy = 'setup';
+  async function setup(zoneId, subdomain) {
+    if (!zoneId) return { ok: false, error: 'Pilih zone dulu.' };
+    if (!validSubdomain(subdomain)) return { ok: false, error: 'Subdomain tidak valid. Pakai huruf kecil, angka, dan dash, tanpa spasi. Contoh: srv9' };
+    busy = 'setup';
     try {
-      const r = await fetch('/api/domain/setup', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ zoneId, subdomain: subdomain.trim().toLowerCase() }) });
+      const r = await fetch('/api/domain/setup', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ zoneId, subdomain }) });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || 'gagal pasang domain');
-      showSetup = false; showConnect = false; subdomain = ''; apiToken = '';
       await loadStatus();
-    } catch (e) { err = e.message; }
-    busy = '';
+      await loadIngress();
+      return { ok: true };
+    } catch (e) { return { ok: false, error: e.message }; }
+    finally { busy = ''; }
   }
 
   async function restart() {
@@ -69,198 +116,153 @@
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || 'gagal restart tunnel');
       await loadStatus();
-    } catch (e) { err = e.message; }
-    busy = '';
+      return { ok: true };
+    } catch (e) { err = e.message; return { ok: false, error: e.message }; }
+    finally { busy = ''; }
   }
 
   async function disconnect() {
-    const host = domain && domain.hostname ? domain.hostname : 'domain ini';
-    if (!window.confirm('Putuskan domain ' + host + '? Tunnel + DNS akan dihapus dari Cloudflare.')) return;
-    err = ''; busy = 'disconnect';
+    busy = 'disconnect';
     try {
       const r = await fetch('/api/domain/disconnect', { method: 'POST', credentials: 'same-origin' });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || 'gagal putuskan domain');
-      showSetup = false; showConnect = false; subdomain = ''; apiToken = '';
       await loadStatus();
-    } catch (e) { err = e.message; }
-    busy = '';
+      await loadIngress();
+      return { ok: true };
+    } catch (e) { return { ok: false, error: e.message }; }
+    finally { busy = ''; }
   }
 
-  function startChange() { showConnect = true; showSetup = false; err = ''; }
-
-  // --- Domain tambahan ---
-  $: previewHostname = (() => {
-    const sub = extraSubdomain.trim().toLowerCase();
-    const z = extraZones.find((x) => x.id === extraZoneId);
-    if (!sub || !z || !validSubdomain(sub)) return '';
-    return sub + '.' + z.name;
-  })();
-
-  async function mulaiTambah() {
-    errExtra = ''; showTambah = true;
-    if (!extraZones.length) {
-      try {
-        const r = await fetch('/api/domain/zones', { credentials: 'same-origin' });
-        const d = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(d.error || 'gagal ambil zones');
-        extraZones = d.zones || [];
-        extraZoneId = extraZones.length ? extraZones[0].id : '';
-      } catch (e) { errExtra = e.message; }
-    }
-  }
-
-  async function tambahExtra() {
-    const sub = extraSubdomain.trim().toLowerCase();
-    const port = parseInt(extraPort, 10);
-    if (!extraZoneId) { errExtra = 'Pilih zone dulu.'; return; }
-    if (!validSubdomain(sub)) { errExtra = 'Subdomain tidak valid. Pakai huruf kecil, angka, dan dash, tanpa spasi.'; return; }
-    if (!Number.isInteger(port) || port < 1 || port > 65535) { errExtra = 'Port harus angka 1-65535.'; return; }
-    errExtra = ''; busy = 'extraAdd';
+  async function extraAdd({ zoneId, subdomain, port }) {
+    if (!zoneId) return { ok: false, error: 'Pilih zone dulu.' };
+    if (!validSubdomain(subdomain)) return { ok: false, error: 'Subdomain tidak valid. Pakai huruf kecil, angka, dan dash, tanpa spasi.' };
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false, error: 'Port harus angka 1-65535.' };
+    busy = 'extraAdd';
     try {
-      const r = await fetch('/api/domain/extra/add', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ zoneId: extraZoneId, subdomain: sub, port }) });
+      const r = await fetch('/api/domain/extra/add', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ zoneId, subdomain, port }) });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || 'gagal tambah domain');
-      showTambah = false; extraSubdomain = ''; extraPort = '';
       await loadStatus();
-    } catch (e) { errExtra = e.message; }
-    busy = '';
+      await loadIngress();
+      return { ok: true };
+    } catch (e) { return { ok: false, error: e.message }; }
+    finally { busy = ''; }
   }
 
-  async function hapusExtra(hostname) {
-    if (!window.confirm('Hapus domain ' + hostname + '? DNS dan aturan tunnel di Cloudflare ikut dihapus.')) return;
+  async function extraDelete(hostname) {
     busy = 'extraDel';
     try {
       const r = await fetch('/api/domain/extra/delete', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hostname }) });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(d.error || 'gagal hapus domain');
       await loadStatus();
-    } catch (e) { err = e.message; }
-    busy = '';
+      await loadIngress();
+      return { ok: true };
+    } catch (e) { err = e.message; return { ok: false, error: e.message }; }
+    finally { busy = ''; }
   }
 
-  $: dotClass = domain ? (domain.status === 'running' ? 'running' : domain.status === 'starting' || domain.status === 'restarting' ? 'restarting' : domain.status === 'crashed' ? 'crashed' : 'stopped') : 'stopped';
-  $: connected = !!(domain && domain.connected);
+  async function zoneSave({ zoneId, fallbackOrigin }) {
+    if (!zoneId) return { ok: false, error: 'Pilih zone dulu.' };
+    if (!validHostname(fallbackOrigin)) return { ok: false, error: 'Fallback origin tidak valid. Isi hostname lengkap, contoh: almaatafest2026.web.id' };
+    busy = 'zoneSave';
+    try {
+      const r = await fetch('/api/domain/ingress/zone', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ zoneId, fallbackOrigin }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || 'gagal simpan config SaaS');
+      await loadIngress();
+      return { ok: true };
+    } catch (e) { return { ok: false, error: e.message }; }
+    finally { busy = ''; }
+  }
 
-  onMount(loadStatus);
+  async function zoneDelete(zoneId) {
+    busy = 'zoneDel';
+    try {
+      const r = await fetch('/api/domain/ingress/zone/delete', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ zoneId }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || 'gagal hapus zone');
+      await loadIngress();
+      return { ok: true };
+    } catch (e) { return { ok: false, error: e.message }; }
+    finally { busy = ''; }
+  }
+
+  async function ingressAdd({ hostname, port, zoneId }) {
+    if (!validHostname(hostname)) return { ok: false, error: 'Hostname tidak valid. Isi hostname lengkap, contoh: app.contoh.com' };
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false, error: 'Port harus angka 1-65535.' };
+    busy = 'ingressAdd';
+    try {
+      const r = await fetch('/api/domain/ingress/add', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hostname, port, zoneId: zoneId || undefined }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || 'gagal tambah ingress');
+      await loadIngress();
+      await loadStatus(0, true);
+      return { ok: true, hostname: d.hostname, cnameTarget: d.cnameTarget };
+    } catch (e) { return { ok: false, error: e.message }; }
+    finally { busy = ''; }
+  }
+
+  async function ingressDelete(hostname) {
+    busy = 'ingressDel';
+    try {
+      const r = await fetch('/api/domain/ingress/delete', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hostname }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || 'gagal hapus ingress');
+      await loadIngress();
+      await loadStatus(0, true);
+      return { ok: true };
+    } catch (e) { ingressErr = e.message; return { ok: false, error: e.message }; }
+    finally { busy = ''; }
+  }
+
+  onMount(() => {
+    syncTabFromHash();
+    loadStatus();
+    loadIngress();
+    window.addEventListener('hashchange', syncTabFromHash);
+    // Auto-refresh ringan tiap 30 dtk (mode quiet: tanpa kedip loading/error).
+    pollTimer = setInterval(() => {
+      if (document.hidden) return;
+      loadStatus(0, true);
+      loadIngress(true);
+    }, 30000);
+  });
+
+  onDestroy(() => {
+    window.removeEventListener('hashchange', syncTabFromHash);
+    if (pollTimer) clearInterval(pollTimer);
+  });
 </script>
 
 <div class="anim-slide-up">
   <h2 class="title">Domain</h2>
   <p class="sub">Domain publik untuk ControlPetro lewat Cloudflare Tunnel.</p>
 
-  {#if loading}
-    <div class="card"><p class="muted2">Memuat status domain...</p></div>
-  {:else if connected}
-    <div class="card">
-      <div class="row1"><b class="hostname">{domain.hostname}</b><span class="pill"><span class="dot {dotClass}"></span>{domain.status}</span></div>
-      {#if domain.tunnelId}<p class="muted2">Tunnel: <code>{domain.tunnelId}</code>{#if domain.tunnelName} · {domain.tunnelName}{/if}</p>{/if}
-      <div class="rowbtn" style="margin-top:14px">
-        <button class="btn small" disabled={busy !== ''} on:click={restart}><Icon name="refresh" size={14} /> {busy === 'restart' ? 'Memproses...' : 'Restart Tunnel'}</button>
-        <button class="btn small" disabled={busy !== ''} on:click={startChange}><Icon name="edit" size={14} /> Ganti Domain</button>
-        <button class="btn small danger" disabled={busy !== ''} on:click={disconnect}><Icon name="close" size={14} /> {busy === 'disconnect' ? 'Memproses...' : 'Putuskan'}</button>
-      </div>
-      {#if showConnect}
-        <p class="muted2" style="margin-top:16px">Paste ulang API token untuk ganti domain.</p>
-        <label class="lbl">API Token Cloudflare</label>
-        <input type="password" placeholder="Paste API token Cloudflare" bind:value={apiToken} />
-        <p class="muted2">Izin yang dibutuhkan: Tunnel Edit, DNS Edit, Zone Read, Account Read. <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noreferrer">Buat token di dashboard Cloudflare</a></p>
-        {#if err}<p class="err">{err}</p>{/if}
-        <button class="btn primary" style="margin-top:10px" disabled={busy !== ''} on:click={connect}>{busy === 'connect' ? 'Memproses...' : 'Hubungkan'}</button>
-      {/if}
-      {#if showSetup}
-        <label class="lbl" style="margin-top:16px">Zone</label>
-        <select bind:value={zoneId}>
-          {#each zones as z}<option value={z.id}>{z.name}</option>{/each}
-        </select>
-        <label class="lbl">Subdomain</label>
-        <input placeholder="contoh: srv9" bind:value={subdomain} />
-        {#if err}<p class="err">{err}</p>{/if}
-        <button class="btn primary" style="margin-top:10px" disabled={busy !== ''} on:click={setup}>{busy === 'setup' ? 'Memproses...' : 'Pasang Domain'}</button>
-      {/if}
-      {#if !showConnect && !showSetup && err}<p class="err">{err}</p>{/if}
+  <div class="tabnav">
+    <div class="seg" role="tablist" aria-label="Sub-navigasi Domain">
+      {#each TABS as t}
+        <button role="tab" aria-selected={tab === t.id} class:active={tab === t.id} on:click={() => goTab(t.id)}>
+          <Icon name={t.icon} size={15} /> {t.label}
+        </button>
+      {/each}
     </div>
-
-    <div class="card" style="margin-top:14px">
-      <div class="row1"><h3>Domain Tambahan</h3></div>
-      <p class="muted2">Domain ekstra lewat tunnel yang sama, masing-masing ke port internal sendiri. Contoh: satu domain buat tiap app.</p>
-      {#if domain.extraDomains && domain.extraDomains.length}
-        <div class="extralist">
-          {#each domain.extraDomains as ex}
-            <div class="extrarow">
-              <div class="extrahost"><b>{ex.hostname}</b><span class="muted2"> → port {ex.port}</span></div>
-              <button class="btn small danger" disabled={busy !== ''} on:click={() => hapusExtra(ex.hostname)}><Icon name="trash" size={14} /> {busy === 'extraDel' ? 'Menghapus...' : 'Hapus'}</button>
-            </div>
-          {/each}
-        </div>
-      {:else}
-        <p class="muted2">Belum ada domain tambahan.</p>
-      {/if}
-      {#if !showTambah}
-        <button class="btn small" style="margin-top:12px" disabled={busy !== ''} on:click={mulaiTambah}><Icon name="plus" size={14} /> Tambah Domain</button>
-      {:else}
-        <label class="lbl">Zone</label>
-        <select bind:value={extraZoneId}>
-          {#each extraZones as z}<option value={z.id}>{z.name}</option>{/each}
-        </select>
-        <label class="lbl">Subdomain</label>
-        <input placeholder="contoh: bot" bind:value={extraSubdomain} />
-        {#if previewHostname}
-          <p class="preview">Jadinya: <b>{previewHostname}</b></p>
-        {/if}
-        <label class="lbl">Port Internal</label>
-        <input type="number" placeholder="contoh: 3101" bind:value={extraPort} min="1" max="65535" />
-        {#if errExtra}<p class="err">{errExtra}</p>{/if}
-        <div class="rowbtn" style="margin-top:10px">
-          <button class="btn primary small" disabled={busy !== ''} on:click={tambahExtra}>{busy === 'extraAdd' ? 'Memproses...' : 'Tambah'}</button>
-          <button class="btn small" disabled={busy !== ''} on:click={() => { showTambah = false; errExtra = ''; }}>Batal</button>
-        </div>
-      {/if}
-    </div>
-  {:else}
-    <div class="card">
-      <p class="muted2">Belum ada domain.</p>
-      {#if !showSetup}
-        <label class="lbl">API Token Cloudflare</label>
-        <input type="password" placeholder="Paste API token Cloudflare" bind:value={apiToken} />
-        <p class="muted2">Izin yang dibutuhkan: Tunnel Edit, DNS Edit, Zone Read, Account Read. <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noreferrer">Buat token di dashboard Cloudflare</a></p>
-        {#if err}<p class="err">{err}</p>{/if}
-        <button class="btn primary" style="margin-top:10px" disabled={busy !== ''} on:click={connect}>{busy === 'connect' ? 'Memproses...' : 'Hubungkan'}</button>
-      {/if}
-      {#if showSetup}
-        <label class="lbl" style="margin-top:16px">Zone</label>
-        <select bind:value={zoneId}>
-          {#each zones as z}<option value={z.id}>{z.name}</option>{/each}
-        </select>
-        <label class="lbl">Subdomain</label>
-        <input placeholder="contoh: srv9" bind:value={subdomain} />
-        {#if err}<p class="err">{err}</p>{/if}
-        <button class="btn primary" style="margin-top:10px" disabled={busy !== ''} on:click={setup}>{busy === 'setup' ? 'Memproses...' : 'Pasang Domain'}</button>
-      {/if}
-    </div>
-  {/if}
-
-  <div class="card" style="margin-top:14px">
-    <div class="row1"><h3>Log Tunnel</h3><button class="btn small" disabled={busy !== ''} on:click={loadStatus}><Icon name="refresh" size={14} /> Refresh Status</button></div>
-    <pre class="logbox">{domain && domain.logs && domain.logs.length ? domain.logs.join('\n') : 'Belum ada log.'}</pre>
   </div>
+
+  {#if tab === 'dashboard'}
+    <DomainDashboard {domain} {loading} {err} {busy} onRestart={restart} onRefresh={() => loadStatus()} onGoTab={goTab} />
+  {:else if tab === 'cloudflare'}
+    <DomainCloudflare {domain} {loading} {err} {busy} onConnect={connect} onSetup={setup} onRestart={restart} onDisconnect={disconnect} onExtraAdd={extraAdd} onExtraDelete={extraDelete} onLoadZones={loadZones} />
+  {:else if tab === 'ingress'}
+    <DomainIngress {ingress} {ingressErr} {busy} onZoneSave={zoneSave} onZoneDelete={zoneDelete} onIngressAdd={ingressAdd} onIngressDelete={ingressDelete} onRefreshIngress={() => loadIngress()} onLoadZones={loadZones} />
+  {/if}
 </div>
 
 <style>
   .title{font-size:24px;letter-spacing:-.02em;margin:4px 0 4px}
-  .sub{color:var(--muted);font-size:14px;margin:0 0 16px}
-  h3{margin:0;font-size:16px}
-  .muted2{color:var(--muted);font-size:13px;margin:8px 0 0}
-  .row1{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
-  .hostname{font-size:19px;letter-spacing:-.02em;word-break:break-all}
-  .rowbtn{display:flex;gap:8px;flex-wrap:wrap}
-  .lbl{display:block;font-size:13px;font-weight:600;margin:14px 0 6px}
-  .err{color:#FF3B30;font-size:13px;margin:10px 0 0}
-  .logbox{margin-top:12px;background:rgba(0,0,0,.45);border:1px solid var(--border);border-radius:14px;padding:14px 16px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.7;max-height:220px;overflow:auto;white-space:pre-wrap;word-break:break-word;color:var(--text)}
-  .extralist{margin-top:12px;display:flex;flex-direction:column;gap:8px}
-  .extrarow{display:flex;align-items:center;justify-content:space-between;gap:10px;background:rgba(255,255,255,.04);border:1px solid var(--border);border-radius:12px;padding:10px 12px;flex-wrap:wrap}
-  .extrahost{font-size:14px;word-break:break-all}
-  .extrahost .muted2{margin-left:6px}
-  .preview{margin:10px 0 0;font-size:14px;color:var(--muted)}
-  .preview b{color:var(--text)}
+  .sub{color:var(--muted);font-size:14px;margin:0 0 12px}
+  /* Sticky di bawah topbar (63px) supaya sub-tab tetap terlihat saat scroll. */
+  .tabnav{position:sticky;top:63px;z-index:25;background:var(--bg);padding:4px 0 12px}
+  .tabnav .seg button{display:flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap}
 </style>

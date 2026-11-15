@@ -56,6 +56,7 @@ input:focus,select:focus,textarea:focus{border-color:var(--text)}
 .btn:hover{transform:translateY(-1px);box-shadow:var(--glass-inset),0 6px 18px rgba(0,0,0,.1)}
 .btn:active{transform:scale(.97)}
 .btn.primary{background:var(--btn);color:var(--btn-text);border-color:var(--btn);font-size:13px}
+.btn.small{padding:8px 12px;font-size:13px}
 .card{background:var(--glass-bg);border:1px solid var(--glass-border);box-shadow:var(--glass-inset),var(--glass-shadow);border-radius:20px;padding:18px;transition:transform .18s ease,box-shadow .18s ease;position:relative;overflow:hidden}
 .card.hoverable:hover{transform:translateY(-2px);box-shadow:var(--glass-inset),0 12px 32px rgba(0,0,0,.12)}
 .seg{display:flex;background:var(--glass-bg);border:1px solid var(--glass-border);box-shadow:var(--glass-inset);border-radius:12px;padding:4px;gap:4px;position:relative}
@@ -76,7 +77,7 @@ input:focus,select:focus,textarea:focus{border-color:var(--text)}
 .switch input:checked + .slider{background:#34C759}
 .switch input:checked + .slider:before{transform:translateX(20px)}
 [data-theme="dark"] .slider{background:#39393D}
-pre.log{background:#111;color:#EDEDED;padding:14px;border-radius:14px;overflow:auto;max-height:380px;white-space:pre-wrap;font-size:12px;line-height:1.5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+pre.log{background:#111;color:#EDEDED;padding:14px;border-radius:14px;overflow:auto;max-height:75vh;min-height:500px;white-space:pre-wrap;font-size:12px;line-height:1.5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 .spin{animation:spin 1s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 @keyframes fadeIn{from{opacity:0}to{opacity:1}}

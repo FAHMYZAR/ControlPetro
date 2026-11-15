@@ -66,6 +66,7 @@
   {:else}
     <label>Environment <span>1 baris per variabel: KEY=value</span></label>
     <textarea bind:value={envText} rows="8" placeholder={'META_API_KEY=...'}></textarea>
+    <label class="check"><input type="checkbox" bind:checked={cfg.autostart} /> Auto-start saat ControlPetro restart</label>
     <p class="muted2">Disimpan ke app, app otomatis restart. Baris kosong dan # komentar diabaikan.</p>
     {#if err}<p class="err">{err}</p>{/if}
     <div class="row-end">
@@ -84,6 +85,8 @@
   label span{font-weight:400;color:var(--muted)}
   textarea{font-family:ui-monospace,Menlo,monospace;font-size:13px}
   .muted{color:var(--muted)}
+  .check{display:flex;gap:8px;align-items:center;font-weight:500;margin-top:12px}
+  .check input{width:18px;height:18px;accent-color:#34C759}
   .muted2{color:var(--muted);font-size:12px;margin:8px 0}
   .err{color:#FF3B30;font-size:13px}
   .row-end{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
