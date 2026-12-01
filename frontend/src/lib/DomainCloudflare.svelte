@@ -6,28 +6,47 @@
   export let loading = false;
   export let err = '';
   export let busy = '';
+  export let ingress = null;
+  export let ingressErr = '';
   export let onConnect = async () => ({ ok: false, error: '' });
   export let onSetup = async () => ({ ok: false, error: '' });
   export let onRestart = async () => ({});
   export let onDisconnect = async () => ({});
   export let onExtraAdd = async () => ({ ok: false, error: '' });
   export let onExtraDelete = async () => ({});
+  export let onExtraPort = async () => ({ ok: false, error: '' });
+  export let onIngressPort = async () => ({ ok: false, error: '' });
+  export let onRefreshIngress = async () => {};
   export let onLoadZones = async () => ({ ok: false, error: '' });
 
   let apiToken = '', zones = [], zoneId = '', subdomain = '';
   let showSetup = false, showConnect = false, localErr = '';
   let extraZones = [], extraZoneId = '', extraSubdomain = '', extraPort = '';
   let showTambah = false, errExtra = '', searchExtra = '';
+  let filterJenis = 'semua'; // 'semua' | 'utama' | 'tambahan' | 'custom'
   let copiedId = false, copyTimer = null;
+  let editingHost = '', editPort = '', editErr = '', warnHost = '', warnText = '';
 
   $: connected = !!(domain && domain.connected);
   $: dotClass = domain ? (domain.status === 'running' ? 'running' : domain.status === 'starting' || domain.status === 'restarting' ? 'restarting' : domain.status === 'crashed' ? 'crashed' : 'stopped') : 'stopped';
-  $: extras = (domain && domain.extraDomains) || [];
-  $: filteredExtras = (() => {
+  $: tunnelLive = domain && domain.status === 'running';
+  $: tunnelTarget = domain && domain.tunnelId ? domain.tunnelId + '.cfargotunnel.com' : '';
+  $: rules = (ingress && ingress.rules) || [];
+  $: saasZones = (ingress && ingress.saasZones) || [];
+  $: filteredRules = (() => {
     const q = searchExtra.trim().toLowerCase();
-    if (!q) return extras;
-    return extras.filter((d) => (d.hostname || '').toLowerCase().includes(q));
+    return rules.filter((r) => {
+      if (filterJenis !== 'semua') {
+        const j = r.source === 'utama' ? 'utama' : r.source === 'custom' ? 'custom' : 'tambahan';
+        if (j !== filterJenis) return false;
+      }
+      return !q || (r.hostname || '').toLowerCase().includes(q);
+    });
   })();
+  $: filtering = filterJenis !== 'semua' || searchExtra.trim() !== '';
+
+  // Fokus + seleksi isi input port begitu muncul (biar langsung ketik, tanpa tap lagi).
+  function focusInput(node) { node.focus(); node.select(); }
   $: previewHostname = (() => {
     const sub = extraSubdomain.trim().toLowerCase();
     const z = extraZones.find((x) => x.id === extraZoneId);
@@ -36,6 +55,57 @@
   })();
 
   function validSubdomain(s) { return /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(s); }
+
+  // Label DNS per baris: tambahan + utama CNAME ke tunnel, custom CNAME ke fallback origin zone SaaS-nya.
+  function dnsLabel(rule) {
+    if (rule.source === 'custom') {
+      const z = saasZones.find((x) => x.zoneId === rule.zoneId) || saasZones[0];
+      return z && z.fallbackOrigin ? 'CNAME → ' + z.fallbackOrigin : 'CNAME → fallback SaaS';
+    }
+    return tunnelTarget ? 'CNAME → ' + tunnelTarget : 'CNAME → tunnel';
+  }
+
+  function jenisLabel(source) { return source === 'utama' ? 'Utama' : source === 'custom' ? 'Custom' : 'Tambahan'; }
+
+  // Badge status dari hasil backend: active hijau, pending kuning, gagal merah, sisanya netral.
+  function statusBadge(status) {
+    const s = String(status || '').toLowerCase();
+    if (s === 'active') return { label: 'Active', cls: 'ok' };
+    if (s.startsWith('pending') || s === 'initializing') return { label: 'Pending', cls: 'warn' };
+    if (s === 'failed' || s === 'error') return { label: 'Error', cls: 'bad' };
+    if (!s || s === 'unknown') return { label: 'Unknown', cls: 'mute' };
+    return { label: status, cls: 'mute' };
+  }
+
+  function menuItems(rule) {
+    const items = [{ label: 'Salin domain', icon: 'file', onSelect: () => salinTeks(rule.hostname) }];
+    if (rule.kind === 'extra' || (!rule.kind && rule.source === 'tambahan')) items.push({ label: 'Hapus domain', icon: 'trash', danger: true, onSelect: () => hapusExtra(rule.hostname) });
+    return items;
+  }
+
+  function mulaiEdit(rule) {
+    if ((rule.kind ? rule.kind === 'main' : rule.source === 'utama') || busy !== '') return;
+    editingHost = rule.hostname; editPort = String(rule.port); editErr = '';
+  }
+
+  function batalEdit() { editingHost = ''; editErr = ''; }
+
+  async function simpanEdit(rule) {
+    if (editingHost !== rule.hostname) return; // sudah disimpan/dibatalkan (Enter lalu blur)
+    const port = parseInt(editPort, 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) { editErr = 'Port harus angka 1-65535.'; return; }
+    if (port === rule.port) { batalEdit(); return; }
+    const fn = rule.source === 'custom' ? onIngressPort : onExtraPort;
+    const r = await fn({ hostname: rule.hostname, port });
+    if (!r.ok) { editErr = r.error || 'gagal ubah port'; return; }
+    warnHost = r.warning ? rule.hostname : ''; warnText = r.warning || '';
+    editingHost = ''; editErr = '';
+  }
+
+  function editKey(e, rule) {
+    if (e.key === 'Enter') simpanEdit(rule);
+    else if (e.key === 'Escape') batalEdit();
+  }
 
   function shortId(id) {
     if (!id) return '';
@@ -165,33 +235,60 @@
 </div>
 
 <div class="card" style="margin-top:12px">
-  <div class="row1"><h3>Domain Tambahan</h3><span class="muted2" style="margin-top:0">{extras.length} domain</span></div>
-  <p class="muted2">Domain ekstra lewat tunnel yang sama, masing-masing ke port internal sendiri. Contoh: satu domain buat tiap app.</p>
+  <div class="row1"><h3>Semua Domain</h3><span class="muted2" style="margin-top:0">{rules.length} domain</span></div>
+  <p class="muted2">Domain utama, tambahan, dan custom hostname lewat tunnel yang sama. Klik port buat mengubahnya — DNS tidak ikut berubah.</p>
   {#if loading}
-    <p class="muted2">Memuat domain tambahan...</p>
-  {:else if err && !domain}
-    <p class="err">{err}</p>
+    <p class="muted2">Memuat domain...</p>
+  {:else if ingressErr && !ingress}
+    <p class="err">{ingressErr}</p>
+    <button class="btn small" style="margin-top:10px" on:click={onRefreshIngress}>Coba Lagi</button>
   {:else}
     <div class="searchrow">
       <Icon name="search" size={16} />
       <input class="searchinput" placeholder="Cari domain..." bind:value={searchExtra} />
     </div>
-    {#if filteredExtras.length}
+    <div class="filterrow">
+      {#each [['semua', 'Semua'], ['utama', 'Utama'], ['tambahan', 'Tambahan'], ['custom', 'Custom']] as [id, label]}
+        <button class="chip" class:active={filterJenis === id} on:click={() => (filterJenis = id)}>{label}</button>
+      {/each}
+      {#if filtering}<span class="muted2">{filteredRules.length} dari {rules.length}</span>{/if}
+    </div>
+    {#if filteredRules.length}
       <div class="extralist">
-        {#each filteredExtras as ex}
+        {#each filteredRules as rule}
           <div class="extrarow">
-            <div class="extrahost"><b>{ex.hostname}</b><span class="muted2"> → port {ex.port}</span></div>
-            <DotMenu disabled={busy !== ''} items={[
-              { label: 'Salin domain', icon: 'file', onSelect: () => salinTeks(ex.hostname) },
-              { label: 'Hapus domain', icon: 'trash', danger: true, onSelect: () => hapusExtra(ex.hostname) },
-            ]} />
+            <div class="extrahost">
+              <div class="hostline">
+                <b>{rule.hostname}</b>
+                <span class="tag">{jenisLabel(rule.source)}</span>
+                {#if rule.source === 'custom'}
+                  {@const badge = statusBadge(rule.status)}
+                  <span class="statusbadge {badge.cls}">{badge.label}</span>
+                {:else}
+                  <span class="statusbadge {tunnelLive ? 'ok' : 'mute'}">{tunnelLive ? 'Aktif' : (domain.status || 'Unknown')}</span>
+                {/if}
+              </div>
+              <div class="subline muted2">{dnsLabel(rule)}{#if rule.zoneName} · {rule.zoneName}{/if}{#if rule.source === 'custom' && rule.sslStatus} · sertifikat {rule.sslStatus}{/if}</div>
+              {#if editingHost === rule.hostname && editErr}<div class="errline">{editErr}</div>{/if}
+              {#if warnHost === rule.hostname && warnText}<div class="warnline">{warnText}</div>{/if}
+            </div>
+            <div class="rowside">
+              {#if editingHost === rule.hostname}
+                <input class="portinput" type="number" min="1" max="65535" bind:value={editPort} use:focusInput on:keydown={(e) => editKey(e, rule)} on:blur={() => simpanEdit(rule)} disabled={busy !== ''} />
+              {:else if rule.source === 'utama'}
+                <span class="portval" title="Port panel ControlPetro, tidak bisa diubah">:{rule.port}</span>
+              {:else}
+                <button class="portbtn" disabled={busy !== ''} on:click={() => mulaiEdit(rule)} title="Klik buat ubah port">:{rule.port}</button>
+              {/if}
+              <DotMenu disabled={busy !== ''} items={menuItems(rule)} />
+            </div>
           </div>
         {/each}
       </div>
-    {:else if searchExtra.trim()}
-      <p class="muted2">Tidak ada domain yang cocok dengan pencarian.</p>
+    {:else if filtering}
+      <p class="muted2">Tidak ada domain yang cocok dengan filter.</p>
     {:else}
-      <p class="muted2">Belum ada domain tambahan.</p>
+      <p class="muted2">Belum ada domain.</p>
     {/if}
   {/if}
   {#if !showTambah}
@@ -228,10 +325,28 @@
   .btn.danger{color:#FF3B30}
   .searchrow{display:flex;align-items:center;gap:8px;margin-top:12px}
   .searchrow .searchinput{flex:1}
+  .filterrow{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:10px}
+  .chip{border:1px solid var(--border);background:none;border-radius:999px;padding:4px 12px;font-size:12px;font-weight:600;color:var(--muted);cursor:pointer}
+  .chip.active{background:var(--text);border-color:var(--text);color:var(--bg)}
   .extralist{margin-top:12px;display:flex;flex-direction:column;gap:8px}
-  .extrarow{display:flex;align-items:center;justify-content:space-between;gap:10px;background:rgba(255,255,255,.04);border:1px solid var(--border);border-radius:12px;padding:10px 12px}
-  .extrahost{font-size:14px;word-break:break-all;min-width:0}
-  .extrahost .muted2{margin-left:6px}
+  .extrarow{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;background:rgba(255,255,255,.04);border:1px solid var(--border);border-radius:12px;padding:10px 12px}
+  .extrahost{font-size:14px;word-break:break-all;min-width:0;flex:1}
+  .hostline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .subline{font-size:12px;margin-top:2px;word-break:break-all}
+  .rowside{display:flex;align-items:center;gap:8px;flex:none}
+  .tag{display:inline-block;padding:2px 8px;border:1px solid var(--border);border-radius:999px;font-size:11px;color:var(--muted)}
+  .statusbadge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700}
+  .statusbadge.ok{background:rgba(52,199,89,.16);color:#34C759}
+  .statusbadge.warn{background:rgba(255,159,10,.16);color:#FF9F0A}
+  .statusbadge.bad{background:rgba(255,59,48,.14);color:#FF3B30}
+  .statusbadge.mute{background:var(--card2);color:var(--muted)}
+  .portbtn{border:1px solid var(--border);background:var(--card2);border-radius:8px;padding:4px 10px;font-size:14px;font-weight:600;cursor:pointer;color:var(--text)}
+  .portbtn:hover:not(:disabled){border-color:var(--text)}
+  .portbtn:disabled{opacity:.5;cursor:default}
+  .portval{font-size:14px;font-weight:600}
+  .portinput{width:96px;padding:6px 8px;font-size:14px}
+  .warnline{display:block;color:#FF9F0A;font-size:12px;margin-top:4px}
+  .errline{display:block;color:#FF3B30;font-size:12px;margin-top:4px}
   .preview{margin:10px 0 0;font-size:14px;color:var(--muted)}
   .preview b{color:var(--text)}
 </style>

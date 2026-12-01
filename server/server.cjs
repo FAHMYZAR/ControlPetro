@@ -13,7 +13,7 @@ const crypto = require('crypto');
 const os = require('os');
 const http = require('http');
 const https = require('https');
-const { spawn, spawnSync } = require('child_process');
+const { spawn, spawnSync, execFile } = require('child_process');
 
 const BRIDGE_DIR = __dirname; // v3/server
 const CONTAINER_ROOT = path.join(BRIDGE_DIR, '..'); // v3/
@@ -170,8 +170,63 @@ const DOMAIN_FILE = path.join(BRIDGE_DIR, 'domain.json');
 const DOMAIN_BIN_DIR = path.join(BRIDGE_DIR, 'cloudflared-bin');
 let domainConfig = null; // { hostname, tunnelId, tunnelName, tunnelToken, apiToken, zoneId, accountId, dnsRecordId }
 let domainProc = null, domainLogs = [], domainStatus = 'stopped', domainManualStop = false, domainCrashWindow = [];
-function loadDomain() { try { domainConfig = JSON.parse(fs.readFileSync(DOMAIN_FILE, 'utf8')); if (!domainConfig || typeof domainConfig !== 'object') domainConfig = null; } catch { domainConfig = null; } }
-function saveDomain() { try { fs.writeFileSync(DOMAIN_FILE, JSON.stringify(domainConfig || {}, null, 2) + '\n', { mode: 0o600 }); } catch (e) { log('save domain failed', e.message); } }
+let domainFileMtimeMs = 0; // mtime domain.json yang terakhir diketahui bridge (deteksi edit eksternal)
+function domainHostnames(cfg) {
+  const out = [];
+  if (cfg && cfg.hostname) out.push(cfg.hostname);
+  for (const d of ((cfg && cfg.extraDomains) || [])) if (d && d.hostname) out.push(d.hostname);
+  for (const d of ((cfg && cfg.customHostnames) || [])) if (d && d.hostname) out.push(d.hostname);
+  return out;
+}
+function domainSummary(cfg) {
+  return 'extra=' + (((cfg || {}).extraDomains) || []).length + ' custom=' + (((cfg || {}).customHostnames) || []).length + ' rule=' + domainHostnames(cfg).length;
+}
+// Baca domain.json dari disk tanpa menimpa memori. null = file tidak ada / JSON rusak.
+function readDomainFile() {
+  try {
+    const st = fs.statSync(DOMAIN_FILE);
+    const cfg = JSON.parse(fs.readFileSync(DOMAIN_FILE, 'utf8'));
+    if (!cfg || typeof cfg !== 'object') return null;
+    return { cfg, mtimeMs: st.mtimeMs };
+  } catch { return null; }
+}
+function loadDomain() {
+  const r = readDomainFile();
+  domainConfig = r ? r.cfg : null;
+  domainFileMtimeMs = r ? r.mtimeMs : 0;
+}
+// Reload dari disk sebelum mutasi/sync: edit eksternal pada domain.json (mis. tambah
+// domain apex manual) tidak boleh hilang ketimpa save dari memori basi. File tidak
+// berubah sejak load terakhir, atau rusak/hilang -> memori dipertahankan apa adanya.
+function reloadDomainFromDisk(reason) {
+  let mtimeMs = 0;
+  try { mtimeMs = fs.statSync(DOMAIN_FILE).mtimeMs; } catch { return false; }
+  if (mtimeMs === domainFileMtimeMs) return false;
+  const r = readDomainFile();
+  if (!r) { domainPushLog('[domain] reload (' + reason + ') dilewati: domain.json di disk tidak valid, memori dipertahankan'); return false; }
+  const before = domainHostnames(domainConfig), after = domainHostnames(r.cfg);
+  const added = after.filter((h) => !before.includes(h)), removed = before.filter((h) => !after.includes(h));
+  domainConfig = r.cfg; domainFileMtimeMs = r.mtimeMs;
+  domainPushLog('[domain] domain.json berubah di disk (' + reason + '), reload: ' + domainSummary(r.cfg) +
+    (added.length ? ' | + ' + added.join(', ') : '') + (removed.length ? ' | - ' + removed.join(', ') : ''));
+  return true;
+}
+function saveDomain() {
+  try {
+    fs.writeFileSync(DOMAIN_FILE, JSON.stringify(domainConfig || {}, null, 2) + '\n', { mode: 0o600 });
+    try { domainFileMtimeMs = fs.statSync(DOMAIN_FILE).mtimeMs; } catch {}
+  } catch (e) { log('save domain failed', e.message); }
+}
+// Watcher: edit eksternal domain.json langsung masuk memori (tanpa restart), jadi
+// operasi panel berikutnya tidak bekerja dari state basi. Debounce: editor menulis bertahap.
+let domainWatchTimer = null;
+try {
+  fs.watch(path.dirname(DOMAIN_FILE), (ev, fname) => {
+    if (fname && fname !== path.basename(DOMAIN_FILE)) return;
+    clearTimeout(domainWatchTimer);
+    domainWatchTimer = setTimeout(() => { reloadDomainFromDisk('watcher'); }, 300);
+  });
+} catch (e) { log('domain watcher failed', e.message); }
 // Migrasi config SaaS lama (1 zone di field `saas`) ke list `saasZones`; custom hostname
 // lama ikut ke zone itu. Jalan sekali saat startup, hasilnya langsung disimpan.
 function migrateSaasZones() {
@@ -284,6 +339,7 @@ function stopDomain() {
 // custom hostname (menu Ingress) -> port masing-masing. Custom hostname WAJIB ada di sini:
 // request-nya sampai ke tunnel dengan Host = hostname custom, tanpa rule ini kena catch-all 404.
 function buildIngress() {
+  reloadDomainFromDisk('buildIngress');
   const rules = [];
   if (domainConfig && domainConfig.hostname) {
     rules.push({ hostname: domainConfig.hostname, service: 'http://localhost:' + PORT });
@@ -300,14 +356,21 @@ function buildIngress() {
 // Sinkron ingress tunnel ke PORT saat ini (penting habis pindah server: alokasi port baru
 // beda dengan port waktu tunnel dibuat). Idempotent, jalan di background saat startup.
 // Kalau restart=true, tunnel di-restart biar config baru langsung ke-apply.
+let lastSyncedHostnames = []; // hostname hasil sync terakhir, buat log selisih tiap sync
 async function syncDomainIngress(restart) {
   try {
+    reloadDomainFromDisk('sync');
     if (!domainConfig || !domainConfig.apiToken || !domainConfig.tunnelId || !domainConfig.accountId) return;
     const cfg = buildIngress();
+    const hosts = cfg.ingress.filter((r) => r.hostname).map((r) => r.hostname);
+    const added = hosts.filter((h) => !lastSyncedHostnames.includes(h));
+    const removed = lastSyncedHostnames.filter((h) => !hosts.includes(h));
     await cfApi(domainConfig.apiToken, 'PUT', '/accounts/' + domainConfig.accountId + '/cfd_tunnel/' + domainConfig.tunnelId + '/configurations', {
       config: cfg,
     });
-    domainPushLog('[domain] ingress disinkron (' + (cfg.ingress.length - 1) + ' hostname)');
+    lastSyncedHostnames = hosts;
+    domainPushLog('[domain] ingress disinkron (' + hosts.length + ' hostname)' +
+      (added.length ? ' | + ' + added.join(', ') : '') + (removed.length ? ' | - ' + removed.join(', ') : ''));
     if (restart) {
       domainPushLog('[domain] restart tunnel biar config baru ke-apply...');
       stopDomain(); domainManualStop = false; await startDomain();
@@ -722,14 +785,70 @@ setInterval(monitorSave, 30000);
 // (di bagian backup, lebih bawah) terinisialisasi, jadi backupWalkSize akan throw (TDZ) dan
 // disk ke-cache 0 selama 60 detik. Sampel pertama diambil interval 2 detik kemudian (setelah
 // seluruh module selesai di-load), jadi history terisi dengan benar.
+// ---- Stats yang sadar container (cgroup) ----
+// Di dalam container, os.totalmem()/freemem() dan statfs() mengembalikan angka
+// HOST (puluhan GB), bukan limit yang ditegakkan ke container. Kalau file cgroup
+// tersedia, pakai itu; kalau tidak, fallback ke angka host (deployment non-container).
+function readCgroupNum(names) {
+  for (const n of names) {
+    try {
+      const v = fs.readFileSync('/sys/fs/cgroup/' + n, 'utf8').trim();
+      if (v === '' || v === 'max') continue;
+      const num = parseInt(v, 10);
+      if (Number.isFinite(num) && num > 0) return num;
+    } catch {}
+  }
+  return null;
+}
+function cgroupMem() {
+  const total = readCgroupNum(['memory.max', 'memory.limit_in_bytes']);
+  const used = readCgroupNum(['memory.current', 'memory.usage_in_bytes']);
+  if (total && used !== null) return { total, free: Math.max(0, total - used) };
+  return null;
+}
+function readEnvFileVar(key) {
+  try {
+    if (fs.existsSync(ENV_FILE)) {
+      const m = fs.readFileSync(ENV_FILE, 'utf8').match(new RegExp('^' + key + '=(.+)$', 'm'));
+      if (m) return m[1].trim();
+    }
+  } catch {}
+  return null;
+}
+// Limit disk container tidak bisa dibaca dari dalam (kuota diatur panel), jadi
+// dibaca dari env BRIDGE_DISK_LIMIT_MB (process.env atau file .env yang sama
+// dengan BRIDGE_PASSWORD). Tanpa limit, disk fallback ke statfs (angka host).
+function diskLimitBytes() {
+  const raw = process.env.BRIDGE_DISK_LIMIT_MB || readEnvFileVar('BRIDGE_DISK_LIMIT_MB');
+  const mb = raw ? parseInt(String(raw).trim(), 10) : NaN;
+  return Number.isFinite(mb) && mb > 0 ? mb * 1024 * 1024 : null;
+}
+// Pemakaian disk riil (du) dihitung di background tiap 60 detik karena lambat;
+// /api/stats menyajikan cache terakhir, fallback ke statfs sampai walk pertama selesai.
+const DISK_USAGE_ROOT = path.join(BRIDGE_DIR, '..', '..'); // /home/container
+let diskUsageCache = null; // { bytes, at }
+function refreshDiskUsage() {
+  execFile('du', ['-sb', DISK_USAGE_ROOT], { timeout: 120000 }, (err, stdout) => {
+    if (err) return;
+    const n = parseInt(String(stdout).split(/\s+/)[0], 10);
+    if (Number.isFinite(n) && n >= 0) diskUsageCache = { bytes: n, at: Date.now() };
+  });
+}
+setTimeout(refreshDiskUsage, 5000);
+setInterval(refreshDiskUsage, 60000);
 app.get('/api/stats', (req, res) => {
   let disk = null;
-  try { const s = fs.statfsSync(CONTAINER_ROOT); disk = { free: s.bfree * s.bsize, total: s.blocks * s.bsize }; } catch {}
+  const limit = diskLimitBytes();
+  if (limit && diskUsageCache && Date.now() - diskUsageCache.at < 180000) {
+    disk = { free: Math.max(0, limit - diskUsageCache.bytes), total: limit };
+  } else {
+    try { const s = fs.statfsSync(CONTAINER_ROOT); disk = { free: s.bfree * s.bsize, total: s.blocks * s.bsize }; } catch {}
+  }
   const latest = monitorHistory.length ? monitorHistory[monitorHistory.length - 1].apps : {};
   res.json({
     bridgeUptimeSec: Math.floor((Date.now() - STARTED_AT) / 1000),
     node: process.version, cpuCount: os.cpus().length, load: os.loadavg(),
-    mem: { total: os.totalmem(), free: os.freemem() }, osUptimeSec: Math.floor(os.uptime()),
+    mem: cgroupMem() || { total: os.totalmem(), free: os.freemem() }, osUptimeSec: Math.floor(os.uptime()),
     disk, apps: appListJson(),
     monitor: { history: monitorHistory, latest },
   });
@@ -1146,7 +1265,7 @@ async function cfApi(apiToken, method, path, body) {
   }
   return j.result;
 }
-app.get('/api/domain/status', (req, res) => res.json({ ok: true, domain: domainPublic() }));
+app.get('/api/domain/status', (req, res) => { reloadDomainFromDisk('status'); return res.json({ ok: true, domain: domainPublic() }); });
 app.post('/api/domain/connect', async (req, res) => {
   const apiToken = String((req.body || {}).apiToken || '').trim();
   if (!apiToken) return res.status(400).json({ error: 'apiToken wajib diisi' });
@@ -1154,6 +1273,7 @@ app.post('/api/domain/connect', async (req, res) => {
     await cfApi(apiToken, 'GET', '/user/tokens/verify');
     const zones = await cfApi(apiToken, 'GET', '/zones?status=active&per_page=100');
     const list = (Array.isArray(zones) ? zones : []).map((z) => ({ id: z.id, name: z.name, accountId: z.account && z.account.id }));
+    reloadDomainFromDisk('connect');
     if (!domainConfig) domainConfig = {};
     domainConfig.apiToken = apiToken;
     if (list[0] && list[0].accountId) domainConfig.accountId = list[0].accountId;
@@ -1166,6 +1286,7 @@ app.post('/api/domain/setup', async (req, res) => {
   const subdomain = String((req.body || {}).subdomain || '').trim().toLowerCase();
   if (!zoneId || !subdomain) return res.status(400).json({ error: 'zoneId + subdomain wajib diisi' });
   if (!/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(subdomain)) return res.status(400).json({ error: 'subdomain tidak valid (huruf/angka/dash, tanpa spasi)' });
+  reloadDomainFromDisk('setup');
   const apiToken = domainConfig && domainConfig.apiToken;
   if (!apiToken) return res.status(400).json({ error: 'hubungkan Cloudflare dulu (paste API token)' });
   try {
@@ -1241,6 +1362,13 @@ app.get('/api/domain/zones', async (req, res) => {
     return res.json({ ok: true, zones: list });
   } catch (e) { return res.status(400).json({ error: 'gagal ambil zones: ' + e.message }); }
 });
+// Peringatan lunak buat ganti port: port belum dipakai app terdaftar mana pun.
+// Bukan error, cuma info — domain tetap disimpan, user yang putuskan.
+function portWarning(port) {
+  if (port === PORT) return '';
+  const used = (appConfigs || []).some((c) => c && Number(c.port) === port);
+  return used ? '' : 'Tidak ada app terdaftar di port ' + port + ' — pastikan app sudah jalan di port ini.';
+}
 // POST /api/domain/extra/add {zoneId, subdomain, port} -> tambah domain ke tunnel yang sama.
 app.post('/api/domain/extra/add', async (req, res) => {
   const zoneId = String((req.body || {}).zoneId || '').trim();
@@ -1249,6 +1377,7 @@ app.post('/api/domain/extra/add', async (req, res) => {
   if (!zoneId || !subdomain) return res.status(400).json({ error: 'zoneId + subdomain wajib diisi' });
   if (!/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(subdomain)) return res.status(400).json({ error: 'subdomain tidak valid (huruf/angka/dash, tanpa spasi)' });
   if (!Number.isInteger(port) || port < 1 || port > 65535) return res.status(400).json({ error: 'port harus angka 1-65535' });
+  reloadDomainFromDisk('extra/add');
   const apiToken = domainConfig && domainConfig.apiToken;
   if (!apiToken) return res.status(400).json({ error: 'hubungkan Cloudflare dulu (paste API token)' });
   if (!domainConfig || !domainConfig.tunnelId || !domainConfig.accountId) return res.status(400).json({ error: 'pasang domain utama dulu' });
@@ -1274,6 +1403,7 @@ app.post('/api/domain/extra/add', async (req, res) => {
 app.post('/api/domain/extra/delete', async (req, res) => {
   const hostname = String((req.body || {}).hostname || '').trim().toLowerCase();
   if (!hostname) return res.status(400).json({ error: 'hostname wajib diisi' });
+  reloadDomainFromDisk('extra/delete');
   const apiToken = domainConfig && domainConfig.apiToken;
   if (!apiToken) return res.status(400).json({ error: 'hubungkan Cloudflare dulu (paste API token)' });
   try {
@@ -1290,6 +1420,42 @@ app.post('/api/domain/extra/delete', async (req, res) => {
     await syncDomainIngress(true);
     return res.json({ ok: true, hostname });
   } catch (e) { return res.status(400).json({ error: 'gagal hapus domain: ' + e.message }); }
+});
+// POST /api/domain/extra/port {hostname, port} -> ubah port domain tambahan. DNS tidak disentuh:
+// CNAME domain tambahan menunjuk ke tunnel, bukan ke port, jadi ganti port cukup update
+// domain.json + sync tunnel. Tidak perlu API token (tidak ada panggilan Cloudflare).
+app.post('/api/domain/extra/port', async (req, res) => {
+  const hostname = String((req.body || {}).hostname || '').trim().toLowerCase();
+  const port = parseInt((req.body || {}).port, 10);
+  if (!hostname) return res.status(400).json({ error: 'hostname wajib diisi' });
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return res.status(400).json({ error: 'port harus angka 1-65535' });
+  try {
+    reloadDomainFromDisk('extra/port');
+    const extras = (domainConfig && domainConfig.extraDomains) || [];
+    const item = extras.find((d) => d && d.hostname === hostname);
+    if (!item) return res.status(404).json({ error: 'domain tidak ditemukan' });
+    item.port = port;
+    saveDomain();
+    await syncDomainIngress(true);
+    return res.json({ ok: true, hostname, port, warning: portWarning(port) });
+  } catch (e) { return res.status(400).json({ error: 'gagal ubah port: ' + e.message }); }
+});
+// POST /api/domain/ingress/port {hostname, port} -> ubah port custom hostname. DNS tidak disentuh.
+app.post('/api/domain/ingress/port', async (req, res) => {
+  const hostname = String((req.body || {}).hostname || '').trim().toLowerCase();
+  const port = parseInt((req.body || {}).port, 10);
+  if (!hostname) return res.status(400).json({ error: 'hostname wajib diisi' });
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return res.status(400).json({ error: 'port harus angka 1-65535' });
+  try {
+    reloadDomainFromDisk('ingress/port');
+    const customs = (domainConfig && domainConfig.customHostnames) || [];
+    const item = customs.find((d) => d && d.hostname === hostname);
+    if (!item) return res.status(404).json({ error: 'hostname tidak ditemukan' });
+    item.port = port;
+    saveDomain();
+    await syncDomainIngress(true);
+    return res.json({ ok: true, hostname, port, warning: portWarning(port) });
+  } catch (e) { return res.status(400).json({ error: 'gagal ubah port: ' + e.message }); }
 });
 // ---- Ingress: custom hostname (Cloudflare for SaaS) ----
 // Custom hostname = domain milik pihak lain (DNS di luar akun ini) yang CNAME ke
@@ -1317,12 +1483,18 @@ async function cfListCustomHostnames(apiToken, zoneId) {
 }
 // GET /api/domain/ingress -> semua rule ingress (utama + tambahan + custom) + config SaaS.
 app.get('/api/domain/ingress', async (req, res) => {
+  reloadDomainFromDisk('ingress-list');
   const apiToken = domainConfig && domainConfig.apiToken;
   const zones = saasZones();
   const rules = [];
-  if (domainConfig && domainConfig.hostname) rules.push({ hostname: domainConfig.hostname, port: PORT, source: 'utama' });
+  // Nama zone domain utama (best-effort, dari Cloudflare; domain.json lama tidak menyimpannya).
+  let mainZoneName = '';
+  if (apiToken && domainConfig && domainConfig.zoneId) {
+    try { const z = await cfApi(apiToken, 'GET', '/zones/' + domainConfig.zoneId); mainZoneName = (z && z.name) || ''; } catch {}
+  }
+  if (domainConfig && domainConfig.hostname) rules.push({ hostname: domainConfig.hostname, port: PORT, source: 'utama', kind: 'main', zoneName: mainZoneName });
   for (const d of ((domainConfig && domainConfig.extraDomains) || [])) {
-    if (d && d.hostname) rules.push({ hostname: d.hostname, port: d.port || 0, source: 'tambahan' });
+    if (d && d.hostname) rules.push({ hostname: d.hostname, port: d.port || 0, source: (d.zoneName && d.hostname === d.zoneName) ? 'utama' : 'tambahan', kind: 'extra', zoneName: d.zoneName || '' });
   }
   const customs = ((domainConfig && domainConfig.customHostnames) || []).filter((d) => d && d.hostname);
   // Status Cloudflare (best-effort, per zone): kalau 1 zone gagal dibaca (misal token
@@ -1343,7 +1515,7 @@ app.get('/api/domain/ingress', async (req, res) => {
     const h = cfByHost[d.hostname];
     const zone = saasZoneById(d.zoneId);
     rules.push({
-      hostname: d.hostname, port: d.port || 0, source: 'custom',
+      hostname: d.hostname, port: d.port || 0, source: 'custom', kind: 'custom',
       zoneId: d.zoneId || '', zoneName: zone ? (zone.zoneName || '') : '',
       status: h ? (h.status || 'unknown') : 'unknown',
       sslStatus: h && h.ssl ? (h.ssl.status || '') : '',
@@ -1367,6 +1539,7 @@ async function saveSaasZone(req, res) {
   const fallbackOrigin = String((req.body || {}).fallbackOrigin || '').trim().toLowerCase();
   if (!zoneId || !fallbackOrigin) return res.status(400).json({ error: 'zoneId + fallbackOrigin wajib diisi' });
   if (!validCustomHostname(fallbackOrigin)) return res.status(400).json({ error: 'fallbackOrigin bukan hostname valid' });
+  reloadDomainFromDisk('ingress/zone');
   const apiToken = domainConfig && domainConfig.apiToken;
   if (!apiToken) return res.status(400).json({ error: 'hubungkan Cloudflare dulu (paste API token)' });
   try {
@@ -1392,6 +1565,7 @@ app.post('/api/domain/ingress/saas', saveSaasZone); // alias route lama, perilak
 app.post('/api/domain/ingress/zone/delete', async (req, res) => {
   const zoneId = String((req.body || {}).zoneId || '').trim();
   if (!zoneId) return res.status(400).json({ error: 'zoneId wajib diisi' });
+  reloadDomainFromDisk('ingress/zone/delete');
   const zones = saasZones();
   const idx = zones.findIndex((z) => z && z.zoneId === zoneId);
   if (idx < 0) return res.status(404).json({ error: 'zone tidak ditemukan' });
@@ -1411,6 +1585,7 @@ app.post('/api/domain/ingress/add', async (req, res) => {
   const zoneId = String((req.body || {}).zoneId || '').trim();
   if (!validCustomHostname(hostname)) return res.status(400).json({ error: 'hostname tidak valid (contoh: app.contoh.com)' });
   if (!Number.isInteger(port) || port < 1 || port > 65535) return res.status(400).json({ error: 'port harus angka 1-65535' });
+  reloadDomainFromDisk('ingress/add');
   const apiToken = domainConfig && domainConfig.apiToken;
   if (!apiToken) return res.status(400).json({ error: 'hubungkan Cloudflare dulu (paste API token)' });
   if (!domainConfig || !domainConfig.tunnelId || !domainConfig.accountId) return res.status(400).json({ error: 'pasang domain utama dulu' });
@@ -1445,6 +1620,7 @@ app.post('/api/domain/ingress/add', async (req, res) => {
 app.post('/api/domain/ingress/delete', async (req, res) => {
   const hostname = String((req.body || {}).hostname || '').trim().toLowerCase();
   if (!hostname) return res.status(400).json({ error: 'hostname wajib diisi' });
+  reloadDomainFromDisk('ingress/delete');
   const apiToken = domainConfig && domainConfig.apiToken;
   if (!apiToken) return res.status(400).json({ error: 'hubungkan Cloudflare dulu (paste API token)' });
   try {
@@ -1471,6 +1647,7 @@ app.post('/api/domain/ingress/delete', async (req, res) => {
   } catch (e) { return res.status(400).json({ error: 'gagal hapus ingress: ' + e.message }); }
 });
 app.post('/api/domain/disconnect', async (req, res) => {
+  reloadDomainFromDisk('disconnect');
   const apiToken = domainConfig && domainConfig.apiToken;
   const old = domainConfig || {};
   try {

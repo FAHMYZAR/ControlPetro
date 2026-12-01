@@ -13,22 +13,12 @@
   export let onLoadZones = async () => ({ ok: false, error: '' });
 
   let showZoneForm = false, editingZoneId = '', zoneFormZoneId = '', zoneFormFallback = '', errZone = '', zoneOptions = [];
-  let searchRoute = '', routePage = 1;
   let showIngressAdd = false, ingressHostname = '', ingressPort = '', ingressZoneId = '', errIngress = '', cnameInfo = null;
 
   // Fallback ke field `saas` lama kalau backend yang tersaji belum yang baru.
   $: zones = (ingress && ingress.saasZones) || (ingress && ingress.saas ? [{ zoneId: '', zoneName: ingress.saas.zoneName, fallbackOrigin: ingress.saas.fallbackOrigin }] : []);
   $: rules = (ingress && ingress.rules) || [];
   $: customs = rules.filter((r) => r.source === 'custom');
-  // Card routing hanya menampilkan custom hostname, 5 per halaman.
-  $: routeFiltered = customs.filter((r) => {
-    const q = searchRoute.trim().toLowerCase();
-    return !q || (r.hostname || '').toLowerCase().includes(q);
-  });
-  $: routePages = Math.max(1, Math.ceil(routeFiltered.length / 5));
-  $: routePageClamped = Math.min(routePage, routePages);
-  $: routeShown = routeFiltered.slice((routePageClamped - 1) * 5, routePageClamped * 5);
-  $: searchRoute, routePage = 1; // ganti pencarian -> balik ke halaman 1
 
   // Badge status dari hasil backend: active hijau, pending kuning, gagal merah, sisanya netral.
   function statusBadge(status) {
@@ -212,48 +202,6 @@
   {/if}
 </div>
 
-<div class="card" style="margin-top:12px">
-  <div class="row1">
-    <h3>Ingress Routing</h3>
-    <div class="rowbtn">
-      <span class="muted2" style="margin-top:0">{customs.length} custom</span>
-      <button class="btn small" disabled={busy !== ''} on:click={onRefreshIngress}><Icon name="refresh" size={14} /> Refresh</button>
-    </div>
-  </div>
-  <p class="muted2">Custom hostname yang diteruskan tunnel ke port internal.</p>
-  <div class="searchrow">
-    <Icon name="search" size={16} />
-    <input class="searchinput" placeholder="Cari hostname..." bind:value={searchRoute} />
-  </div>
-  {#if ingressErr}
-    <p class="err">{ingressErr}</p>
-  {:else if !ingress}
-    <p class="muted2">Memuat routing...</p>
-  {:else if routeShown.length}
-    <div class="extralist">
-      {#each routeShown as rule}
-        <div class="extrarow">
-          <div class="extrahost">
-            <b>{rule.hostname}</b>
-            <span class="muted2">→ localhost:{rule.port}</span>
-          </div>
-        </div>
-      {/each}
-    </div>
-    {#if routePages > 1}
-      <div class="pager">
-        <button class="btn small" disabled={routePageClamped <= 1} on:click={() => routePage = routePageClamped - 1}>Sebelumnya</button>
-        <span class="muted2" style="margin-top:0">Halaman {routePageClamped} dari {routePages}</span>
-        <button class="btn small" disabled={routePageClamped >= routePages} on:click={() => routePage = routePageClamped + 1}>Berikutnya</button>
-      </div>
-    {/if}
-  {:else if searchRoute.trim()}
-    <p class="muted2">Tidak ada custom hostname yang cocok dengan pencarian.</p>
-  {:else}
-    <p class="muted2">Belum ada aturan routing custom.</p>
-  {/if}
-</div>
-
 <style>
   h3{margin:0;font-size:16px}
   .muted2{color:var(--muted);font-size:13px;margin:8px 0 0}
@@ -261,8 +209,6 @@
   .rowbtn{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
   .lbl{display:block;font-size:13px;font-weight:600;margin:14px 0 6px}
   .err{color:#FF3B30;font-size:13px;margin:10px 0 0}
-  .searchrow{display:flex;align-items:center;gap:8px;margin-top:12px}
-  .searchrow .searchinput{flex:1}
   .extralist{margin-top:12px;display:flex;flex-direction:column;gap:8px}
   .extrarow{display:flex;align-items:center;justify-content:space-between;gap:10px;background:rgba(255,255,255,.04);border:1px solid var(--border);border-radius:12px;padding:10px 12px}
   .extrahost{font-size:14px;word-break:break-all;min-width:0}
@@ -274,5 +220,4 @@
   .statusbadge.bad{background:rgba(255,59,48,.14);color:#FF3B30}
   .statusbadge.mute{background:var(--card2);color:var(--muted)}
   .cnamebox{margin-top:12px;background:rgba(255,255,255,.04);border:1px solid var(--border);border-radius:12px;padding:12px;font-size:14px;word-break:break-all}
-  .pager{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:12px}
 </style>

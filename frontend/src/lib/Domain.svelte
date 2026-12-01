@@ -17,7 +17,7 @@
 
   let domain = null, loading = true;
   let err = '';
-  let busy = ''; // 'connect' | 'setup' | 'restart' | 'disconnect' | 'status' | 'extraAdd' | 'extraDel' | 'zoneSave' | 'zoneDel' | 'ingressAdd' | 'ingressDel'
+  let busy = ''; // 'connect' | 'setup' | 'restart' | 'disconnect' | 'status' | 'extraAdd' | 'extraDel' | 'extraPort' | 'ingressPort' | 'zoneSave' | 'zoneDel' | 'ingressAdd' | 'ingressDel'
   let ingress = null, ingressErr = '';
   let zonesCache = null;
   let pollTimer = null;
@@ -163,6 +163,34 @@
     finally { busy = ''; }
   }
 
+  async function extraPort({ hostname, port }) {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false, error: 'Port harus angka 1-65535.' };
+    busy = 'extraPort';
+    try {
+      const r = await fetch('/api/domain/extra/port', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hostname, port }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || 'gagal ubah port');
+      await loadStatus(0, true);
+      await loadIngress(true);
+      return { ok: true, warning: d.warning || '' };
+    } catch (e) { return { ok: false, error: e.message }; }
+    finally { busy = ''; }
+  }
+
+  async function ingressPort({ hostname, port }) {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return { ok: false, error: 'Port harus angka 1-65535.' };
+    busy = 'ingressPort';
+    try {
+      const r = await fetch('/api/domain/ingress/port', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hostname, port }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || 'gagal ubah port');
+      await loadStatus(0, true);
+      await loadIngress(true);
+      return { ok: true, warning: d.warning || '' };
+    } catch (e) { return { ok: false, error: e.message }; }
+    finally { busy = ''; }
+  }
+
   async function zoneSave({ zoneId, fallbackOrigin }) {
     if (!zoneId) return { ok: false, error: 'Pilih zone dulu.' };
     if (!validHostname(fallbackOrigin)) return { ok: false, error: 'Fallback origin tidak valid. Isi hostname lengkap, contoh: almaatafest2026.web.id' };
@@ -253,7 +281,7 @@
   {#if tab === 'dashboard'}
     <DomainDashboard {domain} {loading} {err} {busy} onRestart={restart} onRefresh={() => loadStatus()} onGoTab={goTab} />
   {:else if tab === 'cloudflare'}
-    <DomainCloudflare {domain} {loading} {err} {busy} onConnect={connect} onSetup={setup} onRestart={restart} onDisconnect={disconnect} onExtraAdd={extraAdd} onExtraDelete={extraDelete} onLoadZones={loadZones} />
+    <DomainCloudflare {domain} {loading} {err} {busy} {ingress} {ingressErr} onConnect={connect} onSetup={setup} onRestart={restart} onDisconnect={disconnect} onExtraAdd={extraAdd} onExtraDelete={extraDelete} onExtraPort={extraPort} onIngressPort={ingressPort} onRefreshIngress={() => loadIngress()} onLoadZones={loadZones} />
   {:else if tab === 'ingress'}
     <DomainIngress {ingress} {ingressErr} {busy} onZoneSave={zoneSave} onZoneDelete={zoneDelete} onIngressAdd={ingressAdd} onIngressDelete={ingressDelete} onRefreshIngress={() => loadIngress()} onLoadZones={loadZones} />
   {/if}
